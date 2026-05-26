@@ -1,0 +1,197 @@
+#version 430 core
+
+layout(local_size_x = 256) in;
+
+struct Particle {
+    vec4 positionType;
+    vec4 velocity;
+};
+
+layout(std430, binding = 0) readonly buffer ParticlesIn {
+    Particle particles[];
+};
+
+layout(std430, binding = 5) writeonly buffer ParticlesOut {
+    Particle particlesOut[];
+};
+
+layout(std430, binding = 8) readonly buffer AccelerationsIn {
+    vec4 accelerationsIn[];
+};
+
+layout(std430, binding = 9) writeonly buffer AccelerationsOut {
+    vec4 accelerationsOut[];
+};
+
+layout(std430, binding = 1) readonly buffer CellCounts {
+    uint cellCounts[];
+};
+
+layout(std430, binding = 6) readonly buffer CellOffsets {
+    uint cellOffsets[];
+};
+
+layout(std430, binding = 3) readonly buffer Interactions {
+    float interactions[];
+};
+
+uniform uint uParticleCount;
+uniform uint uSpeciesCount;
+uniform uint uGridResolution;
+uniform float uWorldRadius;
+uniform float uMinRadius;
+uniform float uMaxRadius;
+uniform float uMaxRadius2;
+uniform float uMinRadiusInv;
+uniform float uRadiusRangeInv;
+uniform float uInvWorldSize;
+uniform int uReach;
+uniform float uRepulsionStrength;
+uniform float uForceScale;
+uniform float uDamping;
+uniform float uMaxVelocity;
+uniform bool uEnableVelocityClamp;
+uniform float uBoundaryBounce;
+uniform bool uUseLeapfrog;
+uniform bool uUsePerSpeciesRadius;
+uniform float uPressureStrength;
+uniform float uDt;
+
+uint cellIndex(ivec3 c) {
+    uint r = uGridResolution;
+    return uint(c.x) + uint(c.y) * r + uint(c.z) * r * r;
+}
+
+int wrapCoord(int c) {
+    int r = int(uGridResolution);
+    if (c < 0) {
+        return c + r;
+    }
+    if (c >= r) {
+        return c - r;
+    }
+    return c;
+}
+
+ivec3 positionToCell(vec3 p) {
+    vec3 normalized = clamp((p + vec3(uWorldRadius)) * uInvWorldSize, vec3(0.0), vec3(0.999999));
+    return ivec3(normalized * float(uGridResolution));
+}
+
+float forceCurve(float r, float attraction) {
+    float t = (r - uMinRadius) * uRadiusRangeInv;
+    float attract = attraction * (1.0 - abs(2.0 * t - 1.0));
+    float repulse = -uRepulsionStrength * (1.0 - r * uMinRadiusInv);
+    return mix(attract, repulse, step(r, uMinRadius));
+}
+
+void main() {
+    uint id = gl_GlobalInvocationID.x;
+    if (id >= uParticleCount) {
+        return;
+    }
+
+    Particle self = particles[id];
+    vec3 pos = self.positionType.xyz;
+    vec3 totalForce = vec3(0.0);
+    float density = 0.0;
+    uint selfType = min(uint(self.positionType.w + 0.5), uSpeciesCount - 1u);
+    const uint interactionMatrixSize = 256u;
+
+    int reach = uReach;
+    ivec3 baseCell = positionToCell(pos);
+    float maxRadius2 = uMaxRadius2;
+    vec3 worldSize = vec3(uWorldRadius * 2.0);
+    float cellSize = (uWorldRadius * 2.0) / float(uGridResolution);
+    vec3 worldMin = vec3(-uWorldRadius);
+    vec3 halfCell = vec3(cellSize * 0.5);
+
+    for (int dz = -reach; dz <= reach; ++dz) {
+        int z = wrapCoord(baseCell.z + dz);
+        for (int dy = -reach; dy <= reach; ++dy) {
+            int y = wrapCoord(baseCell.y + dy);
+            for (int dx = -reach; dx <= reach; ++dx) {
+                int x = wrapCoord(baseCell.x + dx);
+                vec3 cellMin = worldMin + vec3(x, y, z) * cellSize;
+                vec3 cellCenter = cellMin + halfCell;
+                vec3 centerDelta = cellCenter - pos;
+                centerDelta -= worldSize * round(centerDelta / worldSize);
+                vec3 wrappedCellMin = pos + centerDelta - halfCell;
+                vec3 wrappedCellMax = wrappedCellMin + vec3(cellSize);
+                vec3 outside = max(max(wrappedCellMin - pos, pos - wrappedCellMax), vec3(0.0));
+                if (dot(outside, outside) > maxRadius2) {
+                    continue;
+                }
+                uint cellId = cellIndex(ivec3(x, y, z));
+                uint count = cellCounts[cellId];
+                uint base = cellOffsets[cellId] - count;
+                for (uint i = 0u; i < count; ++i) {
+                    uint otherId = base + i;
+                    if (otherId == id) {
+                        continue;
+                    }
+                    Particle other = particles[otherId];
+                    vec3 delta = other.positionType.xyz - pos;
+                    delta -= worldSize * round(delta / worldSize);
+                    float r2 = dot(delta, delta);
+                    if (r2 > maxRadius2 || r2 < 0.00000001) {
+                        continue;
+                    }
+                    uint otherType = min(uint(other.positionType.w + 0.5), uSpeciesCount - 1u);
+                    uint index = selfType * 16u + otherType;
+                    float attraction = interactions[index];
+                    float pairRadius2 = maxRadius2;
+                    if (uUsePerSpeciesRadius) {
+                        float pairRadius = interactions[interactionMatrixSize + index];
+                        pairRadius2 = pairRadius * pairRadius;
+                        if (r2 > pairRadius2) {
+                            continue;
+                        }
+                    }
+                    float invR = inversesqrt(r2);
+                    float r = r2 * invR;
+                    if (r < uMinRadius) {
+                        density += 1.0 - (r * uMinRadiusInv);
+                    }
+                    totalForce += delta * invR * forceCurve(r, attraction);
+                }
+            }
+        }
+    }
+
+    if (uPressureStrength > 0.0) {
+        float forceLen2 = dot(totalForce, totalForce);
+        if (forceLen2 > 0.00000001) {
+            totalForce -= totalForce * inversesqrt(forceLen2) * (density * uPressureStrength);
+        }
+    }
+
+    vec3 acceleration = totalForce * uForceScale;
+    vec3 velocity;
+    if (uUseLeapfrog) {
+        vec3 vHalf = self.velocity.xyz + accelerationsIn[id].xyz * (uDt * 0.5);
+        pos += vHalf * uDt;
+        velocity = (vHalf + acceleration * (uDt * 0.5)) * uDamping;
+    } else {
+        vec3 newVelocity = self.velocity.xyz + acceleration * uDt;
+        pos += newVelocity * uDt;
+        velocity = newVelocity * uDamping;
+    }
+    if (uEnableVelocityClamp) {
+        float speed2 = dot(velocity, velocity);
+        float maxVelocity2 = uMaxVelocity * uMaxVelocity;
+        if (speed2 > maxVelocity2) {
+            velocity *= uMaxVelocity * inversesqrt(speed2);
+        }
+    }
+
+    vec3 limit = vec3(uWorldRadius);
+    pos = mod(pos + limit, worldSize);
+    pos += mix(vec3(0.0), worldSize, lessThan(pos, vec3(0.0)));
+    pos -= limit;
+
+    self.positionType.xyz = pos;
+    self.velocity.xyz = velocity;
+    particlesOut[id] = self;
+    accelerationsOut[id] = vec4(acceleration, 0.0);
+}
