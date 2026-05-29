@@ -19,8 +19,16 @@ namespace {
     return ss.str();
 }
 
-[[nodiscard]] GLuint compile(GLenum stage, const std::filesystem::path& path) {
-    const std::string source = readText(path);
+[[nodiscard]] GLuint compile(GLenum stage, const std::filesystem::path& path, std::string_view prefix = {}) {
+    std::string source = readText(path);
+    if (!prefix.empty()) {
+        const std::string version = "#version 430 core\n";
+        if (source.rfind(version, 0) == 0) {
+            source.insert(version.size(), prefix);
+        } else {
+            source.insert(0, std::string(prefix));
+        }
+    }
     const char* sourcePtr = source.c_str();
     const GLuint shader = glCreateShader(stage);
     glShaderSource(shader, 1, &sourcePtr, nullptr);
@@ -87,6 +95,10 @@ ShaderProgram& ShaderProgram::operator=(ShaderProgram&& other) noexcept {
 
 ShaderProgram ShaderProgram::compute(const std::filesystem::path& path) {
     return ShaderProgram(link({compile(GL_COMPUTE_SHADER, path)}));
+}
+
+ShaderProgram ShaderProgram::compute(const std::filesystem::path& path, std::string_view defines) {
+    return ShaderProgram(link({compile(GL_COMPUTE_SHADER, path, defines)}));
 }
 
 ShaderProgram ShaderProgram::graphics(const std::filesystem::path& vertexPath,

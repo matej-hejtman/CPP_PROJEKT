@@ -63,8 +63,10 @@ bool sliderInputFloat(const char* label, float& value, float minValue, float max
     return changed;
 }
 
-std::uint32_t recommendedGridResolution(std::uint32_t particleCount) {
-    const auto recommended = static_cast<std::uint32_t>(std::ceil(std::cbrt(static_cast<double>(particleCount) / 4.0)));
+std::uint32_t recommendedGridResolution(float worldRadius, float maxRadius) {
+    const float diameter = worldRadius * 2.0f;
+    const float safeRadius = std::max(maxRadius, 0.000001f);
+    const auto recommended = static_cast<std::uint32_t>(std::lround(diameter / safeRadius));
     return std::clamp(recommended, 8u, 128u);
 }
 
@@ -267,7 +269,7 @@ void App::drawUi(float frameMs) {
         m_requestReset = true;
         markConfigDirty();
     }
-    const std::uint32_t recommendedGrid = recommendedGridResolution(m_config.particleCount);
+    const std::uint32_t recommendedGrid = recommendedGridResolution(m_config.worldRadius, m_config.maxRadius);
     ImGui::Text("Recommended grid %u", recommendedGrid);
     ImGui::SameLine();
     if (ImGui::Button("Use recommended grid") && m_config.gridResolution != recommendedGrid) {

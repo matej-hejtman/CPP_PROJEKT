@@ -19,6 +19,7 @@ public:
     ShaderProgram& operator=(ShaderProgram&& other) noexcept;
 
     static ShaderProgram compute(const std::filesystem::path& path);
+    static ShaderProgram compute(const std::filesystem::path& path, std::string_view defines);
     static ShaderProgram graphics(const std::filesystem::path& vertexPath,
                                   const std::filesystem::path& fragmentPath);
 

@@ -5,20 +5,24 @@
 #include <cmath>
 #include <random>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 namespace pl {
 namespace {
 
-constexpr GLuint particleBinding = 0;
-constexpr GLuint cellCountBinding = 1;
+constexpr GLuint positionTypeBinding = 0;
+constexpr GLuint cellHeadBinding = 1;
+constexpr GLuint velocityBinding = 2;
 constexpr GLuint interactionBinding = 3;
 constexpr GLuint speciesStyleBinding = 4;
-constexpr GLuint particleWriteBinding = 5;
-constexpr GLuint cellOffsetBinding = 6;
-constexpr GLuint cellWriteBinding = 7;
+constexpr GLuint positionTypeWriteBinding = 5;
+constexpr GLuint particleNextBinding = 6;
+constexpr GLuint velocityWriteBinding = 7;
 constexpr GLuint accelerationBinding = 8;
 constexpr GLuint accelerationWriteBinding = 9;
+constexpr GLuint touchedCellBinding = 10;
+constexpr GLuint touchedCountBinding = 11;
 
 [[nodiscard]] GLuint groupsFor(std::uint64_t count, GLuint groupSize) {
     return static_cast<GLuint>((count + groupSize - 1) / groupSize);
@@ -47,20 +51,37 @@ constexpr GLuint accelerationWriteBinding = 9;
     return false;
 }
 
+
+[[nodiscard]] std::uint32_t simulationVariantIndex(const Config& config) {
+    return (config.usePerSpeciesRadius ? 1u : 0u) |
+        (config.enableLeapfrog ? 2u : 0u) |
+        (config.pressureStrength > 0.0f ? 4u : 0u);
+}
+
+[[nodiscard]] std::string simulationDefines(std::uint32_t variant) {
+    std::string defines;
+    defines += ((variant & 1u) != 0u) ? "#define USE_PER_SPECIES_RADIUS 1\n" : "#define USE_PER_SPECIES_RADIUS 0\n";
+    defines += ((variant & 2u) != 0u) ? "#define USE_LEAPFROG 1\n" : "#define USE_LEAPFROG 0\n";
+    defines += ((variant & 4u) != 0u) ? "#define USE_PRESSURE 1\n" : "#define USE_PRESSURE 0\n";
+    return defines;
+}
+
 }
 
 Simulation::Simulation(const Config& config, const std::filesystem::path& shaderDir)
-    : m_binCounts(ShaderProgram::compute(shaderDir / "bin_count.comp")),
-      m_scanPrefix(ShaderProgram::compute(shaderDir / "scan_prefix.comp")),
-      m_scatterParticles(ShaderProgram::compute(shaderDir / "scatter_particles.comp")),
-      m_simulateBounded(ShaderProgram::compute(shaderDir / "simulate_bounded.comp")),
-      m_simulateWrap(ShaderProgram::compute(shaderDir / "simulate_wrap.comp")),
+    : m_buildGrid(ShaderProgram::compute(shaderDir / "build_grid.comp")),
+      m_clearTouchedCells(ShaderProgram::compute(shaderDir / "clear_touched_cells.comp")),
       m_render(ShaderProgram::graphics(shaderDir / "particles.vert", shaderDir / "particles.frag")),
       m_trailBlit(ShaderProgram::graphics(shaderDir / "trail_blit.vert", shaderDir / "trail_blit.frag")),
       m_trailFade(ShaderProgram::graphics(shaderDir / "trail_blit.vert", shaderDir / "trail_fade.frag")),
       m_bloomExtract(ShaderProgram::graphics(shaderDir / "trail_blit.vert", shaderDir / "bloom_extract.frag")),
       m_bloomBlur(ShaderProgram::graphics(shaderDir / "trail_blit.vert", shaderDir / "bloom_blur.frag")),
       m_bloomComposite(ShaderProgram::graphics(shaderDir / "trail_blit.vert", shaderDir / "bloom_composite.frag")) {
+    for (std::uint32_t variant = 0; variant < m_simulateBounded.size(); ++variant) {
+        const std::string defines = simulationDefines(variant);
+        m_simulateBounded[variant] = ShaderProgram::compute(shaderDir / "simulate_bounded.comp", defines);
+        m_simulateWrap[variant] = ShaderProgram::compute(shaderDir / "simulate_wrap.comp", defines);
+    }
     createTimer();
     cacheUniforms();
     glGenVertexArrays(1, &m_vao);
@@ -83,18 +104,11 @@ void Simulation::createTimer() {
 }
 
 void Simulation::cacheUniforms() {
-    m_binUniforms.particleCount = m_binCounts.uniform("uParticleCount");
-    m_binUniforms.gridResolution = m_binCounts.uniform("uGridResolution");
-    m_binUniforms.worldRadius = m_binCounts.uniform("uWorldRadius");
-    m_binUniforms.invWorldSize = m_binCounts.uniform("uInvWorldSize");
-
-    m_scatterUniforms.particleCount = m_scatterParticles.uniform("uParticleCount");
-    m_scatterUniforms.gridResolution = m_scatterParticles.uniform("uGridResolution");
-    m_scatterUniforms.worldRadius = m_scatterParticles.uniform("uWorldRadius");
-    m_scatterUniforms.invWorldSize = m_scatterParticles.uniform("uInvWorldSize");
-
-    m_scanUniforms.stride = m_scanPrefix.uniform("uStride");
-    m_scanUniforms.count = m_scanPrefix.uniform("uCount");
+    m_buildGridUniforms.particleCount = m_buildGrid.uniform("uParticleCount");
+    m_buildGridUniforms.gridResolution = m_buildGrid.uniform("uGridResolution");
+    m_buildGridUniforms.worldRadius = m_buildGrid.uniform("uWorldRadius");
+    m_buildGridUniforms.invWorldSize = m_buildGrid.uniform("uInvWorldSize");
+    m_clearTouchedUniforms.touchedCount = m_clearTouchedCells.uniform("uTouchedCount");
 
     auto cacheSim = [](ShaderProgram& program) {
         SimUniforms uniforms{};
@@ -121,8 +135,10 @@ void Simulation::cacheUniforms() {
         uniforms.dt = program.uniform("uDt");
         return uniforms;
     };
-    m_boundedUniforms = cacheSim(m_simulateBounded);
-    m_wrapUniforms = cacheSim(m_simulateWrap);
+    for (std::size_t i = 0; i < m_simulateBounded.size(); ++i) {
+        m_boundedUniforms[i] = cacheSim(m_simulateBounded[i]);
+        m_wrapUniforms[i] = cacheSim(m_simulateWrap[i]);
+    }
 
     m_renderUniforms.viewProjection = m_render.uniform("uViewProjection");
     m_renderUniforms.particleSize = m_render.uniform("uParticleSize");
@@ -144,39 +160,6 @@ void Simulation::cacheUniforms() {
     m_bloomPostUniforms.chromaticAberration = m_bloomComposite.uniform("uChromaticAberration");
     m_bloomPostUniforms.vignetteStrength = m_bloomComposite.uniform("uVignetteStrength");
     m_bloomPostUniforms.vignetteRadius = m_bloomComposite.uniform("uVignetteRadius");
-}
-
-GlBuffer& Simulation::prefixScanCounts(std::uint32_t cells) {
-    if (cells == 0) {
-        return m_cellOffsets;
-    }
-    if (cells == 1) {
-        glBindBuffer(GL_COPY_READ_BUFFER, m_cellCounts.id());
-        glBindBuffer(GL_COPY_WRITE_BUFFER, m_cellOffsets.id());
-        glCopyBufferSubData(GL_COPY_READ_BUFFER, GL_COPY_WRITE_BUFFER, 0,
-                            0, static_cast<GLsizeiptr>(cells * sizeof(std::uint32_t)));
-        glBindBuffer(GL_COPY_READ_BUFFER, 0);
-        glBindBuffer(GL_COPY_WRITE_BUFFER, 0);
-        return m_cellOffsets;
-    }
-
-    // The scan result is an inclusive end offset; scatter/simulate derive the
-    // cell start as cellOffsets[cell] - cellCounts[cell].
-    GlBuffer* input = &m_cellCounts;
-    GlBuffer* output = &m_cellOffsets;
-    const GLuint groups = groupsFor(cells, 256);
-    for (std::uint32_t stride = 1; stride < cells; stride <<= 1) {
-        m_scanPrefix.use();
-        m_scanPrefix.setUInt(m_scanUniforms.stride, stride);
-        m_scanPrefix.setUInt(m_scanUniforms.count, cells);
-        input->bindBase(GL_SHADER_STORAGE_BUFFER, cellCountBinding);
-        output->bindBase(GL_SHADER_STORAGE_BUFFER, cellOffsetBinding);
-        glDispatchCompute(groups, 1, 1);
-        glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
-        input = output;
-        output = (output == &m_cellOffsets) ? &m_scanTemp : &m_cellOffsets;
-    }
-    return *input;
 }
 
 void Simulation::reset(const Config& config) {
@@ -208,16 +191,25 @@ void Simulation::reset(const Config& config) {
     }
     std::shuffle(particles.begin(), particles.end(), rng);
 
-    const auto particleBytes = static_cast<GLsizeiptr>(particles.size() * sizeof(Particle));
-    m_particles[0].allocate(particleBytes, particles.data(), GL_DYNAMIC_DRAW);
-    m_particles[1].allocate(particleBytes, particles.data(), GL_DYNAMIC_DRAW);
+    std::vector<std::array<float, 4>> positionTypes(particles.size());
+    std::vector<std::array<float, 4>> velocities(particles.size());
+    for (std::size_t i = 0; i < particles.size(); ++i) {
+        positionTypes[i] = {particles[i].px, particles[i].py, particles[i].pz, particles[i].type};
+        velocities[i] = {particles[i].vx, particles[i].vy, particles[i].vz, particles[i].pad};
+    }
+
+    const auto particleBytes = static_cast<GLsizeiptr>(particles.size() * sizeof(float) * 4);
+    m_positionTypes[0].allocate(particleBytes, positionTypes.data(), GL_DYNAMIC_DRAW);
+    m_positionTypes[1].allocate(particleBytes, positionTypes.data(), GL_DYNAMIC_DRAW);
+    m_velocities[0].allocate(particleBytes, velocities.data(), GL_DYNAMIC_DRAW);
+    m_velocities[1].allocate(particleBytes, velocities.data(), GL_DYNAMIC_DRAW);
     const auto accelBytes = static_cast<GLsizeiptr>(config.particleCount * sizeof(float) * 4);
     m_accelerations[0].allocate(accelBytes, nullptr, GL_DYNAMIC_DRAW);
     m_accelerations[1].allocate(accelBytes, nullptr, GL_DYNAMIC_DRAW);
-    m_cellCounts.allocate(static_cast<GLsizeiptr>(cells * sizeof(GLuint)), nullptr, GL_DYNAMIC_DRAW);
-    m_cellOffsets.allocate(static_cast<GLsizeiptr>(cells * sizeof(GLuint)), nullptr, GL_DYNAMIC_DRAW);
-    m_cellWriteCounts.allocate(static_cast<GLsizeiptr>(cells * sizeof(GLuint)), nullptr, GL_DYNAMIC_DRAW);
-    m_scanTemp.allocate(static_cast<GLsizeiptr>(cells * sizeof(GLuint)), nullptr, GL_DYNAMIC_DRAW);
+    m_cellHeads.allocate(static_cast<GLsizeiptr>(cells * sizeof(GLuint)), nullptr, GL_DYNAMIC_DRAW);
+    m_particleNext.allocate(static_cast<GLsizeiptr>(config.particleCount * sizeof(GLuint)), nullptr, GL_DYNAMIC_DRAW);
+    m_touchedCells.allocate(static_cast<GLsizeiptr>(cells * sizeof(GLuint)), nullptr, GL_DYNAMIC_DRAW);
+    m_touchedCount.allocate(static_cast<GLsizeiptr>(sizeof(GLuint)), nullptr, GL_DYNAMIC_DRAW);
     for (std::size_t i = 0; i < interactionMatrixSize; ++i) {
         m_evaluatedInteractions[i] = evaluateInteractionCurve(config, i, 0.0f);
         m_evaluatedInteractions[interactionMatrixSize + i] = config.interactionRadii[i];
@@ -231,15 +223,27 @@ void Simulation::reset(const Config& config) {
     m_speciesStyle.allocate(static_cast<GLsizeiptr>(style.size() * sizeof(float)),
                             style.data(), GL_DYNAMIC_DRAW);
     m_readBuffer = 0;
-    m_particles[m_readBuffer].bindBase(GL_SHADER_STORAGE_BUFFER, particleBinding);
-    m_particles[1 - m_readBuffer].bindBase(GL_SHADER_STORAGE_BUFFER, particleWriteBinding);
+    m_positionTypes[m_readBuffer].bindBase(GL_SHADER_STORAGE_BUFFER, positionTypeBinding);
+    m_velocities[m_readBuffer].bindBase(GL_SHADER_STORAGE_BUFFER, velocityBinding);
+    m_positionTypes[1 - m_readBuffer].bindBase(GL_SHADER_STORAGE_BUFFER, positionTypeWriteBinding);
+    m_velocities[1 - m_readBuffer].bindBase(GL_SHADER_STORAGE_BUFFER, velocityWriteBinding);
     m_accelerations[m_readBuffer].bindBase(GL_SHADER_STORAGE_BUFFER, accelerationBinding);
     m_accelerations[1 - m_readBuffer].bindBase(GL_SHADER_STORAGE_BUFFER, accelerationWriteBinding);
-    m_cellCounts.bindBase(GL_SHADER_STORAGE_BUFFER, cellCountBinding);
-    m_cellOffsets.bindBase(GL_SHADER_STORAGE_BUFFER, cellOffsetBinding);
-    m_cellWriteCounts.bindBase(GL_SHADER_STORAGE_BUFFER, cellWriteBinding);
+    m_cellHeads.bindBase(GL_SHADER_STORAGE_BUFFER, cellHeadBinding);
+    m_particleNext.bindBase(GL_SHADER_STORAGE_BUFFER, particleNextBinding);
+    m_touchedCells.bindBase(GL_SHADER_STORAGE_BUFFER, touchedCellBinding);
+    m_touchedCount.bindBase(GL_SHADER_STORAGE_BUFFER, touchedCountBinding);
     m_interactions.bindBase(GL_SHADER_STORAGE_BUFFER, interactionBinding);
     m_speciesStyle.bindBase(GL_SHADER_STORAGE_BUFFER, speciesStyleBinding);
+
+    const GLuint invalid = 0xFFFFFFFFu;
+    const GLuint zero = 0u;
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, m_cellHeads.id());
+    glClearBufferData(GL_SHADER_STORAGE_BUFFER, GL_R32UI, GL_RED_INTEGER, GL_UNSIGNED_INT, &invalid);
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, m_touchedCount.id());
+    glClearBufferData(GL_SHADER_STORAGE_BUFFER, GL_R32UI, GL_RED_INTEGER, GL_UNSIGNED_INT, &zero);
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
+    glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
 
     m_allocatedParticles = config.particleCount;
     m_allocatedCells = cells;
@@ -299,13 +303,31 @@ std::vector<float> Simulation::particleData() const {
     if (m_allocatedParticles == 0) {
         return {};
     }
-    const std::size_t byteSize = static_cast<std::size_t>(m_allocatedParticles) * sizeof(Particle);
-    std::vector<float> data(byteSize / sizeof(float));
+
+    const std::size_t vectorFloats = static_cast<std::size_t>(m_allocatedParticles) * 4u;
+    std::vector<float> positionTypes(vectorFloats);
+    std::vector<float> velocities(vectorFloats);
     glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
-    glBindBuffer(GL_SHADER_STORAGE_BUFFER, m_particles[m_readBuffer].id());
-    glGetBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, static_cast<GLsizeiptr>(byteSize),
-                       data.data());
+    const auto byteSize = static_cast<GLsizeiptr>(vectorFloats * sizeof(float));
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, m_positionTypes[m_readBuffer].id());
+    glGetBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, byteSize, positionTypes.data());
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, m_velocities[m_readBuffer].id());
+    glGetBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, byteSize, velocities.data());
     glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
+
+    std::vector<float> data(static_cast<std::size_t>(m_allocatedParticles) * sizeof(Particle) / sizeof(float));
+    for (std::size_t i = 0; i < m_allocatedParticles; ++i) {
+        const std::size_t src = i * 4u;
+        const std::size_t dst = i * 8u;
+        data[dst + 0u] = positionTypes[src + 0u];
+        data[dst + 1u] = positionTypes[src + 1u];
+        data[dst + 2u] = positionTypes[src + 2u];
+        data[dst + 3u] = positionTypes[src + 3u];
+        data[dst + 4u] = velocities[src + 0u];
+        data[dst + 5u] = velocities[src + 1u];
+        data[dst + 6u] = velocities[src + 2u];
+        data[dst + 7u] = velocities[src + 3u];
+    }
     return data;
 }
 
@@ -317,12 +339,32 @@ void Simulation::restoreParticleData(const Config& config, const std::vector<flo
     }
 
     reset(config);
-    const auto byteSize = static_cast<GLsizeiptr>(particleData.size() * sizeof(float));
+    const std::size_t vectorFloats = static_cast<std::size_t>(config.particleCount) * 4u;
+    std::vector<float> positionTypes(vectorFloats);
+    std::vector<float> velocities(vectorFloats);
+    for (std::size_t i = 0; i < config.particleCount; ++i) {
+        const std::size_t src = i * 8u;
+        const std::size_t dst = i * 4u;
+        positionTypes[dst + 0u] = particleData[src + 0u];
+        positionTypes[dst + 1u] = particleData[src + 1u];
+        positionTypes[dst + 2u] = particleData[src + 2u];
+        positionTypes[dst + 3u] = particleData[src + 3u];
+        velocities[dst + 0u] = particleData[src + 4u];
+        velocities[dst + 1u] = particleData[src + 5u];
+        velocities[dst + 2u] = particleData[src + 6u];
+        velocities[dst + 3u] = particleData[src + 7u];
+    }
+
+    const auto byteSize = static_cast<GLsizeiptr>(vectorFloats * sizeof(float));
     m_readBuffer = 0;
-    m_particles[0].update(0, byteSize, particleData.data());
-    m_particles[1].update(0, byteSize, particleData.data());
-    m_particles[m_readBuffer].bindBase(GL_SHADER_STORAGE_BUFFER, particleBinding);
-    m_particles[1 - m_readBuffer].bindBase(GL_SHADER_STORAGE_BUFFER, particleWriteBinding);
+    m_positionTypes[0].update(0, byteSize, positionTypes.data());
+    m_positionTypes[1].update(0, byteSize, positionTypes.data());
+    m_velocities[0].update(0, byteSize, velocities.data());
+    m_velocities[1].update(0, byteSize, velocities.data());
+    m_positionTypes[m_readBuffer].bindBase(GL_SHADER_STORAGE_BUFFER, positionTypeBinding);
+    m_velocities[m_readBuffer].bindBase(GL_SHADER_STORAGE_BUFFER, velocityBinding);
+    m_positionTypes[1 - m_readBuffer].bindBase(GL_SHADER_STORAGE_BUFFER, positionTypeWriteBinding);
+    m_velocities[1 - m_readBuffer].bindBase(GL_SHADER_STORAGE_BUFFER, velocityWriteBinding);
     clearAccelerations();
     m_accelerations[m_readBuffer].bindBase(GL_SHADER_STORAGE_BUFFER, accelerationBinding);
     m_accelerations[1 - m_readBuffer].bindBase(GL_SHADER_STORAGE_BUFFER, accelerationWriteBinding);
@@ -362,50 +404,44 @@ void Simulation::update(float dt, const Config& config) {
         glBeginQuery(GL_TIME_ELAPSED, query);
     }
 
-    const GLuint zero = 0;
-    glBindBuffer(GL_SHADER_STORAGE_BUFFER, m_cellCounts.id());
-    glClearBufferData(GL_SHADER_STORAGE_BUFFER, GL_R32UI, GL_RED_INTEGER, GL_UNSIGNED_INT, &zero);
-    glBindBuffer(GL_SHADER_STORAGE_BUFFER, m_cellWriteCounts.id());
+    m_cellHeads.bindBase(GL_SHADER_STORAGE_BUFFER, cellHeadBinding);
+    m_touchedCells.bindBase(GL_SHADER_STORAGE_BUFFER, touchedCellBinding);
+    m_touchedCount.bindBase(GL_SHADER_STORAGE_BUFFER, touchedCountBinding);
+    m_clearTouchedCells.use();
+    const std::uint64_t maxTouchedCells = std::min<std::uint64_t>(m_allocatedCells, m_allocatedParticles);
+    m_clearTouchedCells.setUInt(m_clearTouchedUniforms.touchedCount, static_cast<GLuint>(maxTouchedCells));
+    glDispatchCompute(groupsFor(maxTouchedCells, 256), 1, 1);
+    glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
+    const GLuint zero = 0u;
+    glBindBuffer(GL_SHADER_STORAGE_BUFFER, m_touchedCount.id());
     glClearBufferData(GL_SHADER_STORAGE_BUFFER, GL_R32UI, GL_RED_INTEGER, GL_UNSIGNED_INT, &zero);
     glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
     glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
 
-    m_particles[m_readBuffer].bindBase(GL_SHADER_STORAGE_BUFFER, particleBinding);
-    m_cellCounts.bindBase(GL_SHADER_STORAGE_BUFFER, cellCountBinding);
-    m_binCounts.use();
-    m_binCounts.setUInt(m_binUniforms.particleCount, config.particleCount);
-    m_binCounts.setUInt(m_binUniforms.gridResolution, config.gridResolution);
-    m_binCounts.setFloat(m_binUniforms.worldRadius, config.worldRadius);
-    m_binCounts.setFloat(m_binUniforms.invWorldSize, 1.0f / (config.worldRadius * 2.0f));
+    m_positionTypes[m_readBuffer].bindBase(GL_SHADER_STORAGE_BUFFER, positionTypeBinding);
+    m_cellHeads.bindBase(GL_SHADER_STORAGE_BUFFER, cellHeadBinding);
+    m_particleNext.bindBase(GL_SHADER_STORAGE_BUFFER, particleNextBinding);
+    m_touchedCells.bindBase(GL_SHADER_STORAGE_BUFFER, touchedCellBinding);
+    m_touchedCount.bindBase(GL_SHADER_STORAGE_BUFFER, touchedCountBinding);
+    m_buildGrid.use();
+    m_buildGrid.setUInt(m_buildGridUniforms.particleCount, config.particleCount);
+    m_buildGrid.setUInt(m_buildGridUniforms.gridResolution, config.gridResolution);
+    m_buildGrid.setFloat(m_buildGridUniforms.worldRadius, config.worldRadius);
+    m_buildGrid.setFloat(m_buildGridUniforms.invWorldSize, 1.0f / (config.worldRadius * 2.0f));
     glDispatchCompute(groupsFor(config.particleCount, 256), 1, 1);
     glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
 
-    const auto cells = static_cast<std::uint32_t>(cellCount(config));
-    GlBuffer& offsets = prefixScanCounts(cells);
-
-    m_cellCounts.bindBase(GL_SHADER_STORAGE_BUFFER, cellCountBinding);
-
-    m_particles[1 - m_readBuffer].bindBase(GL_SHADER_STORAGE_BUFFER, particleWriteBinding);
+    const std::uint32_t variant = simulationVariantIndex(config);
+    ShaderProgram& simulate = config.wrapWorld ? m_simulateWrap[variant] : m_simulateBounded[variant];
+    const SimUniforms& uniforms = config.wrapWorld ? m_wrapUniforms[variant] : m_boundedUniforms[variant];
+    m_positionTypes[m_readBuffer].bindBase(GL_SHADER_STORAGE_BUFFER, positionTypeBinding);
+    m_velocities[m_readBuffer].bindBase(GL_SHADER_STORAGE_BUFFER, velocityBinding);
+    m_positionTypes[1 - m_readBuffer].bindBase(GL_SHADER_STORAGE_BUFFER, positionTypeWriteBinding);
+    m_velocities[1 - m_readBuffer].bindBase(GL_SHADER_STORAGE_BUFFER, velocityWriteBinding);
     m_accelerations[m_readBuffer].bindBase(GL_SHADER_STORAGE_BUFFER, accelerationBinding);
     m_accelerations[1 - m_readBuffer].bindBase(GL_SHADER_STORAGE_BUFFER, accelerationWriteBinding);
-    offsets.bindBase(GL_SHADER_STORAGE_BUFFER, cellOffsetBinding);
-    m_cellWriteCounts.bindBase(GL_SHADER_STORAGE_BUFFER, cellWriteBinding);
-    m_scatterParticles.use();
-    m_scatterParticles.setUInt(m_scatterUniforms.particleCount, config.particleCount);
-    m_scatterParticles.setUInt(m_scatterUniforms.gridResolution, config.gridResolution);
-    m_scatterParticles.setFloat(m_scatterUniforms.worldRadius, config.worldRadius);
-    m_scatterParticles.setFloat(m_scatterUniforms.invWorldSize, 1.0f / (config.worldRadius * 2.0f));
-    glDispatchCompute(groupsFor(config.particleCount, 256), 1, 1);
-    glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
-
-    ShaderProgram& simulate = config.wrapWorld ? m_simulateWrap : m_simulateBounded;
-    const SimUniforms& uniforms = config.wrapWorld ? m_wrapUniforms : m_boundedUniforms;
-    m_particles[1 - m_readBuffer].bindBase(GL_SHADER_STORAGE_BUFFER, particleBinding);
-    m_particles[m_readBuffer].bindBase(GL_SHADER_STORAGE_BUFFER, particleWriteBinding);
-    m_accelerations[1 - m_readBuffer].bindBase(GL_SHADER_STORAGE_BUFFER, accelerationBinding);
-    m_accelerations[m_readBuffer].bindBase(GL_SHADER_STORAGE_BUFFER, accelerationWriteBinding);
-    m_cellCounts.bindBase(GL_SHADER_STORAGE_BUFFER, cellCountBinding);
-    offsets.bindBase(GL_SHADER_STORAGE_BUFFER, cellOffsetBinding);
+    m_cellHeads.bindBase(GL_SHADER_STORAGE_BUFFER, cellHeadBinding);
+    m_particleNext.bindBase(GL_SHADER_STORAGE_BUFFER, particleNextBinding);
     simulate.use();
     simulate.setUInt(uniforms.particleCount, config.particleCount);
     simulate.setUInt(uniforms.speciesCount, config.speciesCount);
@@ -437,6 +473,7 @@ void Simulation::update(float dt, const Config& config) {
     simulate.setFloat(uniforms.dt, std::min(dt, 0.05f));
     glDispatchCompute(groupsFor(config.particleCount, 256), 1, 1);
     glMemoryBarrier(GL_VERTEX_ATTRIB_ARRAY_BARRIER_BIT | GL_SHADER_STORAGE_BARRIER_BIT);
+    m_readBuffer = 1 - m_readBuffer;
 
     if (config.enableGpuTiming) {
         glEndQuery(GL_TIME_ELAPSED);
@@ -515,7 +552,7 @@ void Simulation::drawParticles(const float* viewProjection, const Config& config
     if (m_speciesStyleDirty) {
         uploadSpeciesStyle(config);
     }
-    m_particles[m_readBuffer].bindBase(GL_SHADER_STORAGE_BUFFER, particleBinding);
+    m_positionTypes[m_readBuffer].bindBase(GL_SHADER_STORAGE_BUFFER, positionTypeBinding);
 
     glViewport(0, 0, width, height);
     glEnable(GL_PROGRAM_POINT_SIZE);

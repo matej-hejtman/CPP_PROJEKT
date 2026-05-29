@@ -1,12 +1,7 @@
 #version 430 core
 
-struct Particle {
-    vec4 positionType;
-    vec4 velocity;
-};
-
-layout(std430, binding = 0) readonly buffer Particles {
-    Particle particles[];
+layout(std430, binding = 0) readonly buffer PositionTypes {
+    vec4 positionTypes[];
 };
 
 layout(std430, binding = 4) readonly buffer SpeciesStyle {
@@ -22,9 +17,9 @@ uniform uint uRenderStride;
 out vec4 vColor;
 
 void main() {
-    Particle p = particles[gl_VertexID * int(uRenderStride)];
-    uint type = min(uint(p.positionType.w + 0.5), 15u);
-    vec4 clip = uViewProjection * vec4(p.positionType.xyz, 1.0);
+    vec4 positionType = positionTypes[gl_VertexID * int(uRenderStride)];
+    uint type = min(uint(positionType.w + 0.5), 15u);
+    vec4 clip = uViewProjection * vec4(positionType.xyz, 1.0);
     gl_Position = clip;
 
     float distanceScale = uViewportHeight / max(clip.w, 1.0);

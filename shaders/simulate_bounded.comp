@@ -2,17 +2,20 @@
 
 layout(local_size_x = 256) in;
 
-struct Particle {
-    vec4 positionType;
-    vec4 velocity;
+layout(std430, binding = 0) readonly buffer PositionTypesIn {
+    vec4 positionTypes[];
 };
 
-layout(std430, binding = 0) readonly buffer ParticlesIn {
-    Particle particles[];
+layout(std430, binding = 2) readonly buffer VelocitiesIn {
+    vec4 velocities[];
 };
 
-layout(std430, binding = 5) writeonly buffer ParticlesOut {
-    Particle particlesOut[];
+layout(std430, binding = 5) writeonly buffer PositionTypesOut {
+    vec4 positionTypesOut[];
+};
+
+layout(std430, binding = 7) writeonly buffer VelocitiesOut {
+    vec4 velocitiesOut[];
 };
 
 layout(std430, binding = 8) readonly buffer AccelerationsIn {
@@ -23,12 +26,12 @@ layout(std430, binding = 9) writeonly buffer AccelerationsOut {
     vec4 accelerationsOut[];
 };
 
-layout(std430, binding = 1) readonly buffer CellCounts {
-    uint cellCounts[];
+layout(std430, binding = 1) readonly buffer CellHeads {
+    uint cellHeads[];
 };
 
-layout(std430, binding = 6) readonly buffer CellOffsets {
-    uint cellOffsets[];
+layout(std430, binding = 6) readonly buffer ParticleNext {
+    uint particleNext[];
 };
 
 layout(std430, binding = 3) readonly buffer Interactions {
@@ -80,11 +83,15 @@ void main() {
         return;
     }
 
-    Particle self = particles[id];
-    vec3 pos = self.positionType.xyz;
+    vec4 selfPositionType = positionTypes[id];
+    vec4 selfVelocity = velocities[id];
+    vec3 pos = selfPositionType.xyz;
     vec3 totalForce = vec3(0.0);
+#if USE_PRESSURE
     float density = 0.0;
-    uint selfType = min(uint(self.positionType.w + 0.5), uSpeciesCount - 1u);
+#endif
+    uint selfType = min(uint(selfPositionType.w + 0.5), uSpeciesCount - 1u);
+    uint baseInteraction = selfType * 16u;
     const uint interactionMatrixSize = 256u;
 
     int reach = uReach;
@@ -111,59 +118,58 @@ void main() {
                 }
 
                 uint cellId = cellIndex(ivec3(x, y, z));
-                uint count = cellCounts[cellId];
-                uint base = cellOffsets[cellId] - count;
-                for (uint i = 0u; i < count; ++i) {
-                    uint otherId = base + i;
+                for (uint otherId = cellHeads[cellId]; otherId != 0xFFFFFFFFu; otherId = particleNext[otherId]) {
                     if (otherId == id) {
                         continue;
                     }
-                    Particle other = particles[otherId];
-                    vec3 delta = other.positionType.xyz - pos;
+                    vec4 otherPositionType = positionTypes[otherId];
+                    vec3 delta = otherPositionType.xyz - pos;
                     float r2 = dot(delta, delta);
                     if (r2 > maxRadius2 || r2 < 0.00000001) {
                         continue;
                     }
-                    uint otherType = min(uint(other.positionType.w + 0.5), uSpeciesCount - 1u);
-                    uint index = selfType * 16u + otherType;
+                    uint otherType = min(uint(otherPositionType.w + 0.5), uSpeciesCount - 1u);
+                    uint index = baseInteraction + otherType;
                     float attraction = interactions[index];
                     float pairRadius2 = maxRadius2;
-                    if (uUsePerSpeciesRadius) {
-                        float pairRadius = interactions[interactionMatrixSize + index];
-                        pairRadius2 = pairRadius * pairRadius;
-                        if (r2 > pairRadius2) {
-                            continue;
-                        }
+#if USE_PER_SPECIES_RADIUS
+                    float pairRadius = interactions[interactionMatrixSize + index];
+                    pairRadius2 = pairRadius * pairRadius;
+                    if (r2 > pairRadius2) {
+                        continue;
                     }
+#endif
                     float invR = inversesqrt(r2);
                     float r = r2 * invR;
+#if USE_PRESSURE
                     if (r < uMinRadius) {
                         density += 1.0 - (r * uMinRadiusInv);
                     }
+#endif
                     totalForce += delta * invR * forceCurve(r, attraction);
                 }
             }
         }
     }
 
-    if (uPressureStrength > 0.0) {
-        float forceLen2 = dot(totalForce, totalForce);
-        if (forceLen2 > 0.00000001) {
-            totalForce -= totalForce * inversesqrt(forceLen2) * (density * uPressureStrength);
-        }
+#if USE_PRESSURE
+    float forceLen2 = dot(totalForce, totalForce);
+    if (forceLen2 > 0.00000001) {
+        totalForce -= totalForce * inversesqrt(forceLen2) * (density * uPressureStrength);
     }
+#endif
 
     vec3 acceleration = totalForce * uForceScale;
     vec3 velocity;
-    if (uUseLeapfrog) {
-        vec3 vHalf = self.velocity.xyz + accelerationsIn[id].xyz * (uDt * 0.5);
-        pos += vHalf * uDt;
-        velocity = (vHalf + acceleration * (uDt * 0.5)) * uDamping;
-    } else {
-        vec3 newVelocity = self.velocity.xyz + acceleration * uDt;
-        pos += newVelocity * uDt;
-        velocity = newVelocity * uDamping;
-    }
+#if USE_LEAPFROG
+    vec3 vHalf = selfVelocity.xyz + accelerationsIn[id].xyz * (uDt * 0.5);
+    pos += vHalf * uDt;
+    velocity = (vHalf + acceleration * (uDt * 0.5)) * uDamping;
+#else
+    vec3 newVelocity = selfVelocity.xyz + acceleration * uDt;
+    pos += newVelocity * uDt;
+    velocity = newVelocity * uDamping;
+#endif
     if (uEnableVelocityClamp) {
         float speed2 = dot(velocity, velocity);
         float maxVelocity2 = uMaxVelocity * uMaxVelocity;
@@ -186,8 +192,9 @@ void main() {
         pos.z = clamp(pos.z, -limit.z, limit.z);
     }
 
-    self.positionType.xyz = pos;
-    self.velocity.xyz = velocity;
-    particlesOut[id] = self;
+    selfPositionType.xyz = pos;
+    selfVelocity.xyz = velocity;
+    positionTypesOut[id] = selfPositionType;
+    velocitiesOut[id] = selfVelocity;
     accelerationsOut[id] = vec4(acceleration, 0.0);
 }

@@ -44,25 +44,16 @@ private:
     void uploadSpeciesStyle(const Config& config);
     void createTimer();
     void cacheUniforms();
-    GlBuffer& prefixScanCounts(std::uint32_t cellCount);
 
-    struct BinUniforms {
+    struct BuildGridUniforms {
         GLint particleCount = -1;
         GLint gridResolution = -1;
         GLint worldRadius = -1;
         GLint invWorldSize = -1;
     };
 
-    struct ScatterUniforms {
-        GLint particleCount = -1;
-        GLint gridResolution = -1;
-        GLint worldRadius = -1;
-        GLint invWorldSize = -1;
-    };
-
-    struct ScanUniforms {
-        GLint stride = -1;
-        GLint count = -1;
+    struct ClearTouchedUniforms {
+        GLint touchedCount = -1;
     };
 
     struct SimUniforms {
@@ -123,30 +114,29 @@ private:
     GLuint renderSceneToTexture(const float* viewProjection, const Config& config, int width, int height);
     void runBloom(GLuint sceneTexture, const Config& config, int width, int height);
 
-    ShaderProgram m_binCounts;
-    ShaderProgram m_scanPrefix;
-    ShaderProgram m_scatterParticles;
-    ShaderProgram m_simulateBounded;
-    ShaderProgram m_simulateWrap;
+    ShaderProgram m_buildGrid;
+    ShaderProgram m_clearTouchedCells;
+    std::array<ShaderProgram, 8> m_simulateBounded;
+    std::array<ShaderProgram, 8> m_simulateWrap;
     ShaderProgram m_render;
     ShaderProgram m_trailBlit;
     ShaderProgram m_trailFade;
     ShaderProgram m_bloomExtract;
     ShaderProgram m_bloomBlur;
     ShaderProgram m_bloomComposite;
-    std::array<GlBuffer, 2> m_particles;
+    std::array<GlBuffer, 2> m_positionTypes;
+    std::array<GlBuffer, 2> m_velocities;
     std::array<GlBuffer, 2> m_accelerations;
-    GlBuffer m_cellCounts;
-    GlBuffer m_cellOffsets;
-    GlBuffer m_cellWriteCounts;
-    GlBuffer m_scanTemp;
+    GlBuffer m_cellHeads;
+    GlBuffer m_particleNext;
+    GlBuffer m_touchedCells;
+    GlBuffer m_touchedCount;
     GlBuffer m_interactions;
     GlBuffer m_speciesStyle;
-    BinUniforms m_binUniforms;
-    ScatterUniforms m_scatterUniforms;
-    ScanUniforms m_scanUniforms;
-    SimUniforms m_boundedUniforms;
-    SimUniforms m_wrapUniforms;
+    BuildGridUniforms m_buildGridUniforms;
+    ClearTouchedUniforms m_clearTouchedUniforms;
+    std::array<SimUniforms, 8> m_boundedUniforms;
+    std::array<SimUniforms, 8> m_wrapUniforms;
     RenderUniforms m_renderUniforms;
     TrailUniforms m_trailUniforms;
     BloomUniforms m_bloomUniforms;
